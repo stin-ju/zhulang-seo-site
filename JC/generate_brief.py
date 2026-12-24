@@ -325,7 +325,8 @@ def fetch_predictions_for_matches(conn, match_ids: List[str]) -> List[Dict]:
         return []
     with conn.cursor() as cur:
         cur.execute('''
-            SELECT match_id, ai_name, spf, handicap_spf, score, goals, half_full, analysis
+            SELECT match_id, ai_name, spf, handicap_spf, score, goals, half_full,
+                   win_loss, handicap_win_loss, total_points, score_diff_range, half_win_loss, analysis
             FROM predictions
             WHERE match_id = ANY(%s)
             ORDER BY match_id, ai_name
@@ -334,7 +335,7 @@ def fetch_predictions_for_matches(conn, match_ids: List[str]) -> List[Dict]:
         return [dict(zip(columns, row)) for row in cur.fetchall()]
 
 
-def generate_commentary(matches: List[Dict], predictions: List[Dict], brief_type: str) -> str:
+def generate_commentary(matches: List[Dict], predictions: List[Dict], brief_type: str, sport_type: str = 'football') -> str:
     """生成简报评论（跳过AI API，直接使用备用评论）"""
     # 构建比赛和预测摘要
     match_summary = []
@@ -353,10 +354,10 @@ def generate_commentary(matches: List[Dict], predictions: List[Dict], brief_type
         })
     
     # 直接使用备用评论，跳过AI API调用
-    return generate_fallback_commentary(match_summary, brief_type)
+    return generate_fallback_commentary(match_summary, brief_type, sport_type)
 
 
-def generate_fallback_commentary(match_summary: List[Dict], brief_type: str) -> str:
+def generate_fallback_commentary(match_summary: List[Dict], brief_type: str, sport_type: str = 'football') -> str:
     """生成备用评论（当AI API不可用时）——口径与真实数据严格一致"""
     match_count = len(match_summary)
     covered = [m for m in match_summary if m['predictions']]
@@ -369,6 +370,8 @@ def generate_fallback_commentary(match_summary: List[Dict], brief_type: str) -> 
         names = "、".join(m['teams'] for m in uncovered[:5])
         uncovered_note = f"另有{len(uncovered)}场暂无AI预测（{names}），本简报对其保留空白，不作猜测。\n\n"
 
+    sport_word = '篮球' if sport_type == 'basketball' else '足球'
+
     if brief_type == "prediction":
         return f"""今日共有{match_count}场赛事进入预测视野，其中{len(covered)}场由{ai_count}个AI（{ai_label}）给出了各自的判断。
 
@@ -379,7 +382,7 @@ def generate_fallback_commentary(match_summary: List[Dict], brief_type: str) -> 
 2. AI预测的一致性程度
 3. 关键场次的分歧分析
 
-今日金句：数据是理性的，但足球从来不只是理性的游戏。"""
+今日金句：数据是理性的，但{sport_word}从来不只是理性的游戏。"""
     else:
         return f"""今日{match_count}场赛事已尘埃落定，其中{len(covered)}场有{ai_count}个AI（{ai_label}）的预测记录可供复盘。
 
@@ -388,7 +391,7 @@ def generate_fallback_commentary(match_summary: List[Dict], brief_type: str) -> 
 今日金句：预测的价值不在于每次都准，而在于长期的大数定律。"""
 
 
-def render_match_card(match: Dict, predictions: List[Dict]) -> str:
+def render_match_card(match: Dict, predictions: List[Dict], sport_type: str = 'football') -> str:
     """渲染单场比赛卡片"""
     match_preds = [p for p in predictions if p['match_id'] == match['id']]
     metadata = md(match)
@@ -412,7 +415,26 @@ def render_match_card(match: Dict, predictions: List[Dict]) -> str:
         pred_items = []
         for p in match_preds:
             ai_display = AI_CONFIGS.get(p['ai_name'], {}).get('display', p['ai_name'].replace('AI-', ''))
-            pred_items.append(f'''
+            if sport_type == 'basketball':
+                # 篮球维度：胜负为主值，让分/大小分/分差作补充说明（仅展示既有预测，不作推断）
+                value = p.get('win_loss') or '-'
+                sub_bits = []
+                if p.get('handicap_win_loss'):
+                    sub_bits.append(f"让分 {p['handicap_win_loss']}")
+                if p.get('total_points'):
+                    sub_bits.append(f"大小分 {p['total_points']}")
+                if p.get('score_diff_range'):
+                    sub_bits.append(f"分差 {p['score_diff_range']}")
+                sub_html = ('<div style="font-size:12px;color:var(--text-secondary);margin-top:4px;'
+                            'line-height:1.45;">' + " · ".join(sub_bits) + '</div>') if sub_bits else ''
+                pred_items.append(f'''
+            <div class="prediction-item">
+                <div class="ai-name">{ai_display}</div>
+                <div class="pred-value">{value}</div>
+                {sub_html}
+            </div>''')
+            else:
+                pred_items.append(f'''
             <div class="prediction-item">
                 <div class="ai-name">{ai_display}</div>
                 <div class="pred-value">{p.get('spf', '-')}</div>
@@ -440,11 +462,14 @@ def render_match_card(match: Dict, predictions: List[Dict]) -> str:
     </div>'''
 
 
-def generate_brief_html(date_str: str, brief_type: str, matches: List[Dict], predictions: List[Dict]) -> str:
+def generate_brief_html(date_str: str, brief_type: str, matches: List[Dict], predictions: List[Dict], sport_type: str = 'football') -> str:
     """生成简报HTML"""
     dt = datetime.strptime(date_str, '%Y-%m-%d')
     weekday = WEEKDAY_MAP[dt.weekday()]
-    type_suffix = "赛事预测" if brief_type == "prediction" else "赛后复盘"
+    if sport_type == 'basketball':
+        type_suffix = "篮球赛事预测" if brief_type == "prediction" else "篮球赛后复盘"
+    else:
+        type_suffix = "赛事预测" if brief_type == "prediction" else "赛后复盘"
     title = f"{dt.year}年{dt.month}月{dt.day}日 {weekday} {type_suffix}"
     
     # 生成评论
@@ -456,7 +481,7 @@ def generate_brief_html(date_str: str, brief_type: str, matches: List[Dict], pre
     </section>'''
     
     # 生成比赛卡片
-    matches_html = "\n".join(render_match_card(m, predictions) for m in matches)
+    matches_html = "\n".join(render_match_card(m, predictions, sport_type) for m in matches)
     
     # 填充模板
     html = BRIEF_TEMPLATE.format(
@@ -477,10 +502,14 @@ def generate_brief_html(date_str: str, brief_type: str, matches: List[Dict], pre
     return html
 
 
-def save_brief_to_db(conn, date_str: str, brief_type: str, matches: List[Dict], commentary: str, content_html: str = ''):
+def save_brief_to_db(conn, date_str: str, brief_type: str, matches: List[Dict], commentary: str, content_html: str = '', sport_type: str = 'football'):
     """保存简报到数据库"""
     brief_id = f"brief-{date_str}"
     match_ids = [m['id'] for m in matches]
+    if sport_type == 'basketball':
+        title_text = '篮球赛事预测' if brief_type == 'prediction' else '篮球赛后复盘'
+    else:
+        title_text = '赛事预测' if brief_type == 'prediction' else '赛后复盘'
     
     with conn.cursor() as cur:
         cur.execute('''
@@ -496,12 +525,12 @@ def save_brief_to_db(conn, date_str: str, brief_type: str, matches: List[Dict], 
             brief_id,
             date_str,
             brief_type,
-            f"{date_str} {'赛事预测' if brief_type == 'prediction' else '赛后复盘'}",
+            f"{date_str} {title_text}",
             commentary,
             json.dumps(match_ids),
             len(matches),
             json.dumps({'generated_at': datetime.now().isoformat()}),
-            'football',
+            sport_type,
             content_html
         ))
     conn.commit()
@@ -512,6 +541,7 @@ def main():
     parser.add_argument('--date', default='auto', help='日期 (YYYY-MM-DD) 或 auto')
     parser.add_argument('--type', choices=['prediction', 'review'], default='prediction', help='简报类型')
     parser.add_argument('--output', default='html', choices=['html', 'db', 'both'], help='输出方式')
+    parser.add_argument('--sport', choices=['football', 'basketball'], default='football', help='运动类型（默认 football，与历史口径一致）')
     args = parser.parse_args()
     
     # 确定日期
@@ -528,22 +558,22 @@ def main():
     
     try:
         # 获取比赛数据
-        matches = fetch_matches_by_date(conn, date_str)
+        matches = fetch_matches_by_date(conn, date_str, args.sport)
         if not matches:
             # 回退：找最近一个有比赛的日期（<= 目标日期），避免静默空转
             with conn.cursor() as cur:
                 cur.execute('''
                     SELECT metadata->>'match_date' AS d
                     FROM matches
-                    WHERE sport_type = 'football' AND metadata->>'match_date' IS NOT NULL
+                    WHERE sport_type = %s AND metadata->>'match_date' IS NOT NULL
                       AND metadata->>'match_date' <= %s
                     GROUP BY 1 ORDER BY 1 DESC LIMIT 1
-                ''', (date_str,))
+                ''', (args.sport, date_str))
                 row = cur.fetchone()
             if row and row[0] and row[0] != date_str:
-                print(f"提示: {date_str} 无比赛数据，回退到最近有比赛的日期 {row[0]}")
+                print(f"提示: {date_str} 无{args.sport}比赛数据，回退到最近有比赛的日期 {row[0]}")
                 date_str = row[0]
-                matches = fetch_matches_by_date(conn, date_str)
+                matches = fetch_matches_by_date(conn, date_str, args.sport)
         if not matches:
             print(f"错误: {date_str} 及最近日期均无比赛数据，未生成简报")
             sys.exit(1)
@@ -556,7 +586,7 @@ def main():
         print(f"找到 {len(predictions)} 条预测")
         
         # 生成HTML
-        html = generate_brief_html(date_str, args.type, matches, predictions)
+        html = generate_brief_html(date_str, args.type, matches, predictions, args.sport)
         
         # 输出（HTML写入项目根目录与DB双保险；写根目录失败时降级 /tmp）
         if args.output in ['html', 'both']:
@@ -578,8 +608,8 @@ def main():
                     print(f"⚠️ HTML文件保存失败(不阻断，已存数据库): {e2}")
         
         if args.output in ['db', 'both']:
-            commentary = generate_commentary(matches, predictions, args.type)
-            save_brief_to_db(conn, date_str, args.type, matches, commentary, content_html=html)
+            commentary = generate_commentary(matches, predictions, args.type, args.sport)
+            save_brief_to_db(conn, date_str, args.type, matches, commentary, content_html=html, sport_type=args.sport)
             print(f"简报已保存到数据库(含content_html {len(html)}字符)")
         
         print("简报生成完成!")
