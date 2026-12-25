@@ -1,6 +1,9 @@
 #!/bin/bash
-# start-all.sh - 单进程统一启动（unified.js），无子进程、无多端口编排
-# rebuild: 20260929-unified-single-process
+# start-all.sh - 单进程统一启动（unified.js），前台 exec 运行，生命周期绑定 FaaS 函数实例
+# rebuild: 20261225-faas-foreground-bind
+# 修复背景：2026-12-25 生产 reached_max_replica_limit 风暴——nohup 后台进程脱离函数生命周期，
+# 原地重启时陈旧进程占住 5000，新实例"跳过启动"后 exit 0，平台反复重启直至 Max restarts。
+# 原则：本脚本任何路径都不允许"成功退出"；最终动作必须是前台运行 Node。
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,45 +59,37 @@ if [ -f "$SCRIPT_DIR/JC/requirements.txt" ]; then
     fi
 fi
 
-# ========== 单进程启动（端口5000）==========
+# ========== 单进程启动（端口5000，前台运行）==========
 export DEPLOY_RUN_PORT=5000
-LOG_DIR="/app/work/logs/bypass"
-if [ ! -d "$LOG_DIR" ]; then
-    LOG_DIR="/tmp/logs"
-    mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="."
+
+# 情形A：本容器已有 unified 且 /health 健康（FaaS 对已初始化实例的重复 run command / 暖机调用）
+# —— 不杀不重启、不退出：前台等待既有进程，脚本生命周期与其绑定，绝不 exit 0
+EXISTING_PID="$(ps aux | grep -E 'node unified\.js' | grep -v grep | grep -v codegraph | awk '{print $2}' | head -1)"
+if [ -n "$EXISTING_PID" ] && curl -s -m 3 http://127.0.0.1:5000/health >/dev/null 2>&1; then
+    echo "  unified(PID=$EXISTING_PID) 已在本容器健康运行：前台等待其生命周期，不退出、不重复监听"
+    while kill -0 "$EXISTING_PID" 2>/dev/null; do
+        sleep 10
+        if ! curl -s -m 3 http://127.0.0.1:5000/health >/dev/null 2>&1; then
+            echo "  [SelfHeal] PID=$EXISTING_PID 存活但 /health 无响应，转入清理重启"
+            break
+        fi
+    done
 fi
 
-# 若已有健康的 unified 进程在 5000，则幂等跳过
-if curl -s -m 3 http://127.0.0.1:5000/health >/dev/null 2>&1; then
-    echo "  unified 已在 5000 健康运行，跳过启动"
-else
-    echo "=== 清理旧的多进程残留 ==="
-    for pid in $(ps aux | grep -E "node (server\.js|unified\.js)|node.*server_traditional" | grep -v grep | grep -v codegraph | awk '{print $2}'); do
-        echo "  结束旧进程 $pid"
-        kill "$pid" 2>/dev/null || true
-    done
-    sleep 2
-    if ss -tuln 2>/dev/null | grep -qE "LISTEN.*:5000([[:space:]]|\$)"; then
-        fuser -k 5000/tcp 2>/dev/null || true
-        sleep 1
-    fi
-    echo "=== 启动 unified 单进程 (5000) ==="
-    nohup node unified.js > "$LOG_DIR/unified.log" 2>&1 &
-    # 真实健康探测（最多等约18秒）
-    OK=false
-    for n in 1 2 3 4 5 6; do
-        sleep 3
-        if curl -s -m 3 http://127.0.0.1:5000/health >/dev/null 2>&1; then OK=true; break; fi
-    done
-    if [ "$OK" = true ]; then
-        echo "  ✓ unified 启动成功并通过健康检查"
-    else
-        echo "  ✗ unified 健康检查失败，日志如下："
-        tail -30 "$LOG_DIR/unified.log" 2>/dev/null || true
-        exit 1
-    fi
+# 情形B：无健康实例（全新容器 / 既有实例已退出或失活）——一次性清理后前台拉起
+echo "=== 清理旧的多进程/旧端口残留 ==="
+for pid in $(ps aux | grep -E "node (server\.js|unified\.js)|node.*server_traditional" | grep -v grep | grep -v codegraph | awk '{print $2}'); do
+    echo "  结束旧进程 $pid"
+    kill "$pid" 2>/dev/null || true
+done
+sleep 2
+if ss -tuln 2>/dev/null | grep -qE "LISTEN.*:5000([[:space:]]|\$)"; then
+    fuser -k 5000/tcp 2>/dev/null || true
+    sleep 1
 fi
 
-echo ""
-echo "=== 当前业务进程 ==="
-ps aux | grep -E "node unified\.js" | grep -v grep | grep -v codegraph
+echo "=== 前台启动 unified 单进程 (5000) ==="
+# exec 前台运行：Node 替换本 shell 成为函数主进程，生命周期与 FaaS 函数实例绑定；
+# 平台终止/重启函数实例时 Node 随之终止，杜绝 nohup 脱离监督
+# 日志直出 stdout/stderr（由平台采集），不再只落盘
+exec node unified.js
