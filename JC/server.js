@@ -8,16 +8,25 @@ const { Pool } = require('pg');
 
 // ============ Database Connection ============
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:1538PQKpnIj0buIb6Y@cp-alive-flake-931e9663.pg2.aidap-global.cn-beijing.volces.com:5432/postgres';
-const pgPool = new Pool({
-  connectionString: DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 60000,
-  connectionTimeoutMillis: 15000,
-});
-pgPool.on('error', (err) => {
-  console.error('[PG Pool] Unexpected error on idle client', err.message);
-});
+
+// 进程级共享连接池：存活到进程退出；任何单次请求/任务/finally 不得 end 共享池
+// （20261229 修复：checkAndRecoverDB 曾在 ping 失败时 end 共享池且未真正重建，
+//  导致 "Cannot use a pool after calling end on the pool" 永久 500）
+function buildPgPool() {
+  const pool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 60000,
+    connectionTimeoutMillis: 15000,
+  });
+  pool.on('error', (err) => {
+    console.error('[PG Pool] Unexpected error on idle client', err.message);
+  });
+  return pool;
+}
+
+let pgPool = buildPgPool();
 
 const PORT = process.env.DEPLOY_RUN_PORT || 5000;
 const HOST = '0.0.0.0';
@@ -98,6 +107,11 @@ process.on('unhandledRejection', (reason) => {
 // ============ 数据库连接池自愈 ============
 let dbHealthy = true;
 
+// 受控重建：先建新池并原子替换全局引用（并发请求立即共享同一健康池），再异步回收旧池；
+// 60 秒冷却防抖，避免瞬时抖动期间反复替换；绝不 end 共享池后再"假装重建"
+let lastPoolRebuildAt = 0;
+const POOL_REBUILD_COOLDOWN_MS = 60 * 1000;
+
 async function checkAndRecoverDB() {
   try {
     const client = await pgPool.connect();
@@ -110,11 +124,18 @@ async function checkAndRecoverDB() {
     } finally { client.release(); }
   } catch (err) {
     dbHealthy = false;
-    console.error('[DB] 连接检查失败，重建连接池:', err.message);
+    console.error('[DB] 连接检查失败:', err.message);
+    const now = Date.now();
+    if (now - lastPoolRebuildAt < POOL_REBUILD_COOLDOWN_MS) {
+      console.log('[DB] 重建冷却中，跳过替换（保留现有池继续服务）');
+      return;
+    }
+    lastPoolRebuildAt = now;
     try {
-      await pgPool.end().catch(() => {});
-      pgPool.options.connectionString = DATABASE_URL;
-      console.log('[DB] 连接池已重建');
+      const oldPool = pgPool;
+      pgPool = buildPgPool();          // 新池就绪后原子替换引用
+      console.log('[DB] 已切换到新连接池，异步回收旧池');
+      oldPool.end().catch(() => {});   // 仅回收旧池，不影响新池与并发请求
     } catch (e) {
       console.error('[DB] 重建失败:', e.message);
     }
@@ -1883,6 +1904,9 @@ async function runDailyBackup() {
 
 jcServer.on('request', () => {});
 module.exports = jcServer;
+// 测试钩子：供回归测试真实调用池自愈逻辑（getPgPool 闭包始终返回当前活跃池引用）
+module.exports.checkAndRecoverDB = checkAndRecoverDB;
+module.exports.getPgPool = () => pgPool;
 if (require.main && require.main.filename && require('path').basename(require.main.filename).indexOf('server.js') === 0 && require.main.filename === __filename) {
   const PORT_RUN = process.env.DEPLOY_RUN_PORT || 5000;
   jcServer.listen(PORT_RUN, HOST, () => {
