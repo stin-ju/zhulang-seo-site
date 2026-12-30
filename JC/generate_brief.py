@@ -11,11 +11,12 @@
 import os
 import sys
 import json
+import re
 import argparse
 import requests
 import psycopg2
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 
 def md(match):
@@ -335,6 +336,99 @@ def fetch_predictions_for_matches(conn, match_ids: List[str]) -> List[Dict]:
         return [dict(zip(columns, row)) for row in cur.fetchall()]
 
 
+# ============ 同对阵去重（展示层，不改数据库） ============
+# 背景：CT(传统彩)与竞彩对同一赛事各存一条记录（编号不同，CT 侧 match_time 常为 00:00 占位），
+# 导致简报场次虚高，且"竞彩无预测而 CT 有预测"的场次被误报为"暂无AI预测"。
+# 此处仅对简报展示做去重：同一日期内、归一化后同主客对阵只保留一条。
+TEAM_ALIAS = {
+    # 键为数据源常见简写，值为归一后的代表名（仅用于去重键，不改变展示文本）
+    '曼城': '曼彻斯特城',
+    '曼联': '曼彻斯特联',
+    '热刺': '托特纳姆热刺',
+    '米堡': '米德尔斯堡',
+    '女王巡游': '女王公园巡游者',
+    '女王公园': '女王公园巡游者',
+    '伊普斯': '伊普斯维奇',
+    '布伦特': '布伦特福德',
+    '纽卡斯尔': '纽卡斯尔联',
+    '狼队': '伍尔弗汉普顿',
+    '西布朗': '西布罗姆维奇',
+    '诺丁汉森林': '诺丁汉',
+    '维拉': '阿斯顿维拉',
+    '墨胜利': '墨尔本胜利',
+    '墨尔本胜利': '墨尔本胜利',
+    '阿德莱德': '阿德莱德联',
+    '中央海岸': '中央海岸水手',
+    '西悉尼': '西悉尼流浪者',
+}
+
+_JINGCAI_ID_RE = re.compile(r'^\d{8}_')
+
+
+def _norm_team(name: str) -> str:
+    """队名归一（仅用于去重比较）：别名映射 + 词干包含兜底"""
+    n = (name or '').strip()
+    if not n:
+        return ''
+    n = TEAM_ALIAS.get(n, n)
+    return n
+
+
+def _same_team(a: str, b: str) -> bool:
+    """判断两个队名是否指向同一球队（别名/词干包含）"""
+    a, b = (a or '').strip(), (b or '').strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    na, nb = _norm_team(a), _norm_team(b)
+    if na == nb:
+        return True
+    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    # 词干包含：短名(>=2字)是长名的前缀/后缀，如 纽卡斯尔/纽卡斯尔联、伊普斯/伊普斯维奇、
+    # 热刺/托特纳姆热刺(经别名)、诺丁汉/诺丁汉森林
+    if len(short) >= 2 and (long_.startswith(short) or long_.endswith(short)):
+        return True
+    return False
+
+
+def _keep_score(match: Dict, pred_match_ids: set):
+    """保留优先级打分（元组字典序比较）：有AI预测 > 竞彩编号 > 真实开赛时间
+    - 双方都有预测 -> 竞彩胜（避免同一 AI 对同一场给出两个不同结论）
+    - 竞彩无预测而 CT 有预测 -> CT 胜（保留有预测的一条）
+    - 都无预测 -> 竞彩胜（竞彩记录带真实开赛时间）"""
+    has_pred = match.get('id') in pred_match_ids
+    is_jingcai = bool(_JINGCAI_ID_RE.match(str(match.get('id') or '')))
+    match_time = str(md(match).get('match_time') or '')
+    real_time = bool(match_time) and not match_time.endswith(' 00:00')
+    return (has_pred, is_jingcai, real_time)
+
+
+def dedup_matches(matches: List[Dict], pred_match_ids: set) -> Tuple[List[Dict], List[Tuple[str, str]]]:
+    """同对阵展示层去重：返回 (保留的matches, 合并明细[(kept_id, dropped_id)])
+    同组内取 _keep_score 最高的一条作为保留记录；同一场比赛的其他编号记录仅从展示中合并，不改数据库。"""
+    groups: List[Dict] = []  # 每组: {'rep': 保留记录, 'members': [全部成员]}
+    for m in matches:
+        h, a = m.get('home_team') or '', m.get('away_team') or ''
+        target = None
+        for g in groups:
+            rep = g['rep']
+            if _same_team(h, rep.get('home_team') or '') and _same_team(a, rep.get('away_team') or ''):
+                target = g
+                break
+        if target is None:
+            groups.append({'rep': m, 'members': [m]})
+            continue
+        target['members'].append(m)
+        if _keep_score(m, pred_match_ids) > _keep_score(target['rep'], pred_match_ids):
+            target['rep'] = m
+    kept = [g['rep'] for g in groups]
+    # 按真实开赛时间排序（占位 00:00 的 CT 记录自然排前，真实时间场次按时间顺序展示）
+    kept.sort(key=lambda x: str(md(x).get('match_time') or ''))
+    dropped = [(g['rep']['id'], m['id']) for g in groups for m in g['members'] if m['id'] != g['rep']['id']]
+    return kept, dropped
+
+
 def generate_commentary(matches: List[Dict], predictions: List[Dict], brief_type: str, sport_type: str = 'football') -> str:
     """生成简报评论（跳过AI API，直接使用备用评论）"""
     # 构建比赛和预测摘要
@@ -579,12 +673,26 @@ def main():
             sys.exit(1)
         
         match_ids = [m['id'] for m in matches]
-        print(f"找到 {len(matches)} 场比赛")
-        
-        # 获取预测数据
-        predictions = fetch_predictions_for_matches(conn, match_ids)
-        print(f"找到 {len(predictions)} 条预测")
-        
+        print(f"取数 {len(matches)} 场比赛（含各数据源编号）")
+
+        # 获取全量预测（含所有编号记录），供去重优先级判定
+        predictions_all = fetch_predictions_for_matches(conn, match_ids)
+        pred_match_ids = {p['match_id'] for p in predictions_all}
+
+        # 同对阵去重（展示层）：CT 与竞彩双源同赛只保留一条，优先保留有预测/竞彩编号/真实开赛时间的记录
+        matches, merged_pairs = dedup_matches(matches, pred_match_ids)
+        merged_ids = {did for _, did in merged_pairs}
+        if merged_pairs:
+            print(f"同对阵去重: {len(match_ids)} -> {len(matches)} 场，合并 {len(merged_pairs)} 条:")
+            for kept_id, dropped_id in merged_pairs:
+                print(f"  - {dropped_id} 并入 {kept_id}")
+        else:
+            print(f"同对阵去重: 无重复（{len(matches)} 场）")
+
+        match_ids = [m['id'] for m in matches]
+        predictions = [p for p in predictions_all if p['match_id'] not in merged_ids]
+        print(f"去重后 {len(matches)} 场比赛，{len(predictions)} 条预测")
+
         # 生成HTML
         html = generate_brief_html(date_str, args.type, matches, predictions, args.sport)
         
