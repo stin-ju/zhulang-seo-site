@@ -461,7 +461,8 @@ def generate_fallback_commentary(match_summary: List[Dict], brief_type: str, spo
     ai_label = "、".join(ai_names) if ai_names else "无"
     uncovered_note = ""
     if uncovered:
-        names = "、".join(m['teams'] for m in uncovered[:5])
+        # 列举全部无预测场次，与 len(uncovered) 数字严格一致（此前 [:5] 截断导致"另有N场"只列 5 场）
+        names = "、".join(m['teams'] for m in uncovered)
         uncovered_note = f"另有{len(uncovered)}场暂无AI预测（{names}），本简报对其保留空白，不作猜测。\n\n"
 
     sport_word = '篮球' if sport_type == 'basketball' else '足球'
